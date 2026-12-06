@@ -17,4 +17,5 @@ event-listener = "2.5.1"
 
 [dev-dependencies]
 async-executor = "0.1.2"
+async-io = "2.6.0"
 tokio-test = "0.2.1"
