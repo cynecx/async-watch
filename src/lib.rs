@@ -1,4 +1,4 @@
-//! A single-producer, multi-consumer channel that only retains the *last* sent
+//! A multi-producer, multi-consumer channel that only retains the *last* sent
 //! value.
 //!
 //! Extracted from [Tokio's](https://github.com/tokio-rs/tokio/) `tokio::sync::watch`
@@ -9,46 +9,138 @@
 //!
 //! # Usage
 //!
-//! [`channel`] returns a [`Sender`] / [`Receiver`] pair. These are
-//! the producer and sender halves of the channel. The channel is
-//! created with an initial value. The **latest** value stored in the channel is accessed with
-//! [`Receiver::borrow()`]. Awaiting [`Receiver::changed()`] waits for a new
-//! value to sent by the [`Sender`] half. Awaiting [`Receiver::recv()`] combines
-//! [`Receiver::changed()`] and [`Receiver::borrow()`] where the borrowed value
-//! is cloned and returned.
+//! [`channel`] returns a [`Sender`] / [`Receiver`] pair. These are the producer
+//! and consumer halves of the channel. The channel is created with an initial
+//! value.
 //!
+//! Each [`Receiver`] independently tracks the last value *seen* by its caller.
+//!
+//! To access the **current** value stored in the channel and mark it as *seen*
+//! by a given [`Receiver`], use [`Receiver::borrow_and_update()`].
+//!
+//! To access the current value **without** marking it as *seen*, use
+//! [`Receiver::borrow()`]. (If the value has already been marked *seen*,
+//! [`Receiver::borrow()`] is equivalent to [`Receiver::borrow_and_update()`].)
+//!
+//! For more information on when to use these methods, see
+//! [here](#borrow_and_update-versus-borrow).
+//!
+//! ## Change notifications
+//!
+//! The [`Receiver`] half provides an asynchronous [`changed`] method. This
+//! method is ready when a new, *unseen* value is sent via the [`Sender`] half.
+//!
+//! * [`Receiver::changed()`] returns:
+//!     * `Ok(())` on receiving a new value.
+//!     * `Err(`[`RecvError`](error::RecvError)`)` if the
+//!       channel has been closed __AND__ the current value is *seen*.
+//! * If the current value is *unseen* when calling [`changed`], then
+//!   [`changed`] will return immediately. If the current value is *seen*, then
+//!   it will sleep until either a new message is sent via the [`Sender`] half,
+//!   or the [`Sender`] is dropped.
+//! * On completion, the [`changed`] method marks the new value as *seen*.
+//! * At creation, the initial value is considered *seen*. In other words,
+//!   [`Receiver::changed()`] will not return until a subsequent value is sent.
+//! * New [`Receiver`] instances can be created with [`Sender::subscribe()`].
+//!   The current value at the time the [`Receiver`] is created is considered
+//!   *seen*.
+//!
+//! ## [`changed`] versus [`has_changed`]
+//!
+//! The [`Receiver`] half provides two methods for checking for changes
+//! in the channel, [`has_changed`] and [`changed`].
+//!
+//! * [`has_changed`] is a *synchronous* method that checks whether the current
+//!   value is seen or not and returns a boolean. This method does __not__ mark the
+//!   value as seen.
+//!
+//! * [`changed`] is an *asynchronous* method that will return once an unseen
+//!   value is in the channel. This method does mark the value as seen.
+//!
+//! Note there are two behavioral differences on when these two methods return
+//! an error.
+//!
+//! - [`has_changed`] errors if and only if the channel is closed.
+//! - [`changed`] errors if the channel has been closed __AND__
+//!   the current value is seen.
+//!
+//! See the example below that shows how these methods have different fallibility.
+//!
+//! ## [`borrow_and_update`] versus [`borrow`]
+//!
+//! If the receiver intends to await notifications from [`changed`] in a loop,
+//! [`Receiver::borrow_and_update()`] should be preferred over
+//! [`Receiver::borrow()`].  This avoids a potential race where a new value is
+//! sent between [`changed`] being ready and the value being read. (If
+//! [`Receiver::borrow()`] is used, the loop may run twice with the same value.)
+//!
+//! If the receiver is only interested in the current value, and does not intend
+//! to wait for changes, then [`Receiver::borrow()`] can be used. It may be more
+//! convenient to use [`borrow`](Receiver::borrow) since it's an `&self`
+//! method---[`borrow_and_update`](Receiver::borrow_and_update) requires `&mut
+//! self`.
 //!
 //! # Examples
 //!
+//! The following example prints `hello! world! `.
+//!
+//! ```
+//! use std::time::Duration;
+//! use async_io::Timer;
+//!
+//! # async fn dox(executor: async_executor::LocalExecutor) -> Result<(), Box<dyn std::error::Error>> {
+//! let (tx, mut rx) = async_watch::channel("hello");
+//!
+//! let task = executor.spawn(async move {
+//!     // Use the equivalent of a "do-while" loop so the initial value is
+//!     // processed before awaiting the `changed()` future.
+//!     loop {
+//!         println!("{}! ", *rx.borrow_and_update());
+//!         if rx.changed().await.is_err() {
+//!             break;
+//!         }
+//!     }
+//! });
+//!
+//! Timer::after(Duration::from_millis(100)).await;
+//! tx.send("world")?;
+//!
+//! task.await;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! Difference on fallibility of [`changed`] versus [`has_changed`].
 //! ```
 //! # let executor = async_executor::LocalExecutor::new();
 //! # executor.run(async {
 //! let (tx, mut rx) = async_watch::channel("hello");
-//! let mut rx2 = rx.clone();
+//! tx.send("goodbye").unwrap();
+//! drop(tx);
 //!
-//! // First variant
-//! executor.spawn(async move {
-//!     while let Ok(value) = rx.recv().await {
-//!         println!("received = {:?}", value);
-//!     }
-//! });
+//! // `has_changed` does not mark the value as seen and errors
+//! // since the channel is closed.
+//! assert!(rx.has_changed().is_err());
 //!
-//! // Second variant
-//! executor.spawn(async move {
-//!     while rx2.changed().await.is_ok() {
-//!         println!("received = {:?}", *rx2.borrow());
-//!     }
-//! });
+//! // `changed` returns Ok since the value is not already marked as seen
+//! // even if the channel is closed.
+//! assert!(rx.changed().await.is_ok());
 //!
-//! tx.send("world").unwrap();
+//! // The `changed` call above marks the value as seen.
+//! // The next `changed` call now returns an error as the channel is closed
+//! // AND the current value is seen.
+//! assert!(rx.changed().await.is_err());
 //! # });
 //! ```
 //!
 //! # Closing
 //!
-//! [`Sender::closed`] allows the producer to detect when all [`Receiver`]
-//! handles have been dropped. This indicates that there is no further interest
-//! in the values being produced and work can be stopped.
+//! [`Sender::is_closed`] and [`Sender::closed`] allow the producer to detect
+//! when all [`Receiver`] handles have been dropped. This indicates that there
+//! is no further interest in the values being produced and work can be stopped.
+//!
+//! The value in the channel will not be dropped until all senders and all
+//! receivers have been dropped.
 //!
 //! # Thread safety
 //!
@@ -56,11 +148,20 @@
 //! threads and can be used in a concurrent environment. Clones of [`Receiver`]
 //! handles may be moved to separate threads and also used concurrently.
 //!
-//! [`Sender`]: crate::Sender
-//! [`Receiver`]: crate::Receiver
-//! [`Receiver::recv`]: crate::Receiver::recv
-//! [`channel`]: crate::channel
-//! [`Sender::closed`]: crate::Sender::closed
+//! [`Sender`]: Sender
+//! [`Receiver`]: Receiver
+//! [`changed`]: Receiver::changed
+//! [`has_changed`]: Receiver::has_changed
+//! [`borrow`]: Receiver::borrow
+//! [`borrow_and_update`]: Receiver::borrow_and_update
+//! [`Receiver::changed()`]: Receiver::changed
+//! [`Receiver::borrow()`]: Receiver::borrow
+//! [`Receiver::borrow_and_update()`]:
+//!     Receiver::borrow_and_update
+//! [`channel`]: channel
+//! [`Sender::is_closed`]: Sender::is_closed
+//! [`Sender::closed`]: Sender::closed
+//! [`Sender::subscribe()`]: Sender::subscribe
 
 pub mod error;
 mod state;
@@ -689,7 +790,7 @@ impl<T: Clone> Receiver<T> {
     ///     tx.send("goodbye").unwrap();
     /// });
     ///
-    /// assert_eq!(*rx.borrow(), "hello");
+    /// assert_eq!(*rx.borrow_and_update(), "hello");
     ///
     /// // Waits for the new task to spawn and send the value.
     /// let v = rx.recv().await.unwrap();
@@ -734,8 +835,8 @@ impl<T> Sender<T> {
     /// Beware that attempting to send a value when there are no receivers will
     /// return an error.
     ///
-    /// [`watch`]: crate::sync::watch
-    /// [`watch::channel`]: crate::sync::watch
+    /// [`watch`]: async_watch
+    /// [`watch::channel`]: async_watch
     ///
     /// # Examples
     /// ```
