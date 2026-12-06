@@ -63,22 +63,16 @@
 //! [`Sender::closed`]: crate::Sender::closed
 
 pub mod error;
+mod state;
 
 use event_listener::Event;
 
 use std::ops;
 use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::Ordering::{Relaxed, SeqCst};
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, RwLock, RwLockReadGuard};
 
-/// The initial version starts at zero.
-const VERSION_0: usize = 0b00;
-
-/// The version counter shifted by one position to the left to leave space for the closed bit.
-const VERSION_1: usize = 0b10;
-
-/// The least significant bit signifies a closed channel.
-const CLOSED: usize = 0b01;
+use crate::state::{AtomicState, Version};
 
 /// Receives values from the associated [`Sender`](struct@Sender).
 ///
@@ -89,7 +83,7 @@ pub struct Receiver<T> {
     shared: Arc<Shared<T>>,
 
     /// Last observed version.
-    version: usize,
+    version: Version,
 }
 
 /// Sends values to the associated [`Receiver`](struct@Receiver).
@@ -119,7 +113,7 @@ struct Shared<T> {
     ///
     /// The lowest bit represents a "closed" state. The rest of the bits
     /// represent the current version.
-    version: AtomicUsize,
+    state: AtomicState,
 
     /// Tracks the number of `Receiver` instances.
     ref_count_rx: AtomicUsize,
@@ -159,7 +153,7 @@ struct Shared<T> {
 pub fn channel<T>(init: T) -> (Sender<T>, Receiver<T>) {
     let shared = Arc::new(Shared {
         value: RwLock::new(init),
-        version: AtomicUsize::new(VERSION_0),
+        state: AtomicState::new(),
         ref_count_rx: AtomicUsize::new(1),
         event_value_changed: Event::new(),
         event_all_recv_dropped: Event::new(),
@@ -171,7 +165,7 @@ pub fn channel<T>(init: T) -> (Sender<T>, Receiver<T>) {
 
     let rx = Receiver {
         shared,
-        version: VERSION_0,
+        version: Version::INITIAL,
     };
 
     (tx, rx)
@@ -246,8 +240,8 @@ impl<T> Receiver<T> {
 
     fn maybe_changed(&mut self) -> Option<Result<(), error::RecvError>> {
         // Load the version from the state
-        let state = self.shared.version.load(SeqCst);
-        let new_version = state & !CLOSED;
+        let state = self.shared.state.load();
+        let new_version = state.version();
 
         if self.version != new_version {
             // Observe the new version and return
@@ -255,7 +249,7 @@ impl<T> Receiver<T> {
             return Some(Ok(()));
         }
 
-        if CLOSED == state & CLOSED {
+        if state.is_closed() {
             // All receivers have dropped.
             return Some(Err(error::RecvError {}));
         }
@@ -333,8 +327,8 @@ impl<T> Sender<T> {
         // Replace the value.
         *self.shared.value.write().unwrap() = value;
 
-        // Update the version. 2 (`VERSION_1`) is used so that the CLOSED bit is not set.
-        self.shared.version.fetch_add(VERSION_1, SeqCst);
+        // Update the version.
+        self.shared.state.increment_version_while_locked();
 
         // Notify all watchers.
         self.shared.event_value_changed.notify(usize::MAX);
@@ -366,7 +360,7 @@ impl<T> Sender<T> {
 
 impl<T> Drop for Sender<T> {
     fn drop(&mut self) {
-        self.shared.version.fetch_or(CLOSED, SeqCst);
+        self.shared.state.set_closed();
         self.shared.event_value_changed.notify(usize::MAX);
     }
 }
