@@ -68,7 +68,7 @@ mod state;
 use event_listener::Event;
 
 use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::Ordering::{AcqRel, Relaxed};
 use std::sync::{Arc, RwLock, RwLockReadGuard};
 use std::{mem, ops, panic};
 
@@ -184,6 +184,8 @@ struct Shared<T> {
 
     /// Tracks the number of `Receiver` instances.
     ref_count_rx: AtomicUsize,
+    /// Tracks the number of `Sender` instances.
+    ref_count_tx: AtomicUsize,
 
     /// Event when the value has changed or the `Sender` has been dropped.
     event_value_changed: Event,
@@ -222,6 +224,7 @@ pub fn channel<T>(init: T) -> (Sender<T>, Receiver<T>) {
         value: RwLock::new(init),
         state: AtomicState::new(),
         ref_count_rx: AtomicUsize::new(1),
+        ref_count_tx: AtomicUsize::new(1),
         event_value_changed: Event::new(),
         event_all_recv_dropped: Event::new(),
     });
@@ -715,8 +718,10 @@ impl<T> Clone for Receiver<T> {
 
 impl<T> Drop for Receiver<T> {
     fn drop(&mut self) {
+        // No synchronization necessary as this is only used as a counter and
+        // not memory access.
         if self.shared.ref_count_rx.fetch_sub(1, Relaxed) == 1 {
-            // Notify the single sender.
+            // This is the last `Receiver` handle, notify tasks waiting on `Sender::closed()`
             self.shared.event_all_recv_dropped.notify(usize::MAX);
         }
     }
@@ -742,7 +747,7 @@ impl<T> Sender<T> {
     /// [`send_modify`]: Sender::send_modify
     /// [`send_replace`]: Sender::send_replace
     pub fn send(&self, value: T) -> Result<(), error::SendError<T>> {
-        if self.shared.ref_count_rx.load(Relaxed) == 0 {
+        if self.receiver_count() == 0 {
             // All watchers (`Receiver`s) have been dropped.
             return Err(error::SendError { inner: value });
         }
@@ -1069,12 +1074,42 @@ impl<T> Sender<T> {
     pub fn receiver_count(&self) -> usize {
         self.shared.ref_count_rx.load(Relaxed)
     }
+
+    /// Returns the number of senders that currently exist.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let (tx1, rx) = async_watch::channel("hello");
+    ///
+    /// assert_eq!(1, tx1.sender_count());
+    ///
+    /// let tx2 = tx1.clone();
+    ///
+    /// assert_eq!(2, tx1.sender_count());
+    /// assert_eq!(2, tx2.sender_count());
+    /// ```
+    pub fn sender_count(&self) -> usize {
+        self.shared.ref_count_tx.load(Relaxed)
+    }
+}
+
+impl<T> Clone for Sender<T> {
+    fn clone(&self) -> Self {
+        self.shared.ref_count_tx.fetch_add(1, Relaxed);
+
+        Self {
+            shared: self.shared.clone(),
+        }
+    }
 }
 
 impl<T> Drop for Sender<T> {
     fn drop(&mut self) {
-        self.shared.state.set_closed();
-        self.shared.event_value_changed.notify(usize::MAX);
+        if self.shared.ref_count_tx.fetch_sub(1, AcqRel) == 1 {
+            self.shared.state.set_closed();
+            self.shared.event_value_changed.notify(usize::MAX);
+        }
     }
 }
 
