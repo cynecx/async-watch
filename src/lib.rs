@@ -88,7 +88,7 @@
 //! use std::time::Duration;
 //! use async_io::Timer;
 //!
-//! # async fn dox(executor: async_executor::LocalExecutor) -> Result<(), Box<dyn std::error::Error>> {
+//! # async fn dox(executor: async_executor::LocalExecutor<'static>) -> Result<(), Box<dyn std::error::Error>> {
 //! let (tx, mut rx) = async_watch::channel("hello");
 //!
 //! let task = executor.spawn(async move {
