@@ -13,8 +13,9 @@ keywords = ["async", "asynchronous", "channel", "synchronization"]
 categories = ["asynchronous", "concurrency"]
 
 [dependencies]
-event-listener = "2.5.1"
+event-listener = "5.4.2"
 
 [dev-dependencies]
-async-executor = "0.1.2"
-tokio-test = "0.2.1"
+async-executor = "1.14.1"
+async-io = "2.6.0"
+tokio-test = "0.4.6"
